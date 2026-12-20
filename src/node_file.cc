@@ -38,6 +38,7 @@
 #include "tracing/trace_event.h"
 
 #include "req_wrap-inl.h"
+#include "simdutf.h"
 #include "stream_base-inl.h"
 #include "string_bytes.h"
 #include "threadpoolwork-inl.h"
@@ -48,6 +49,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include <unordered_set>
 
 #if defined(__MINGW32__) || defined(_MSC_VER)
 #include <io.h>
@@ -2298,6 +2300,295 @@ static void MKDir(const FunctionCallbackInfo<Value>& args) {
     FS_SYNC_TRACE_END(mkdir);
   }
 }
+
+#ifndef _WIN32
+namespace {
+
+bool IsNormalizedPosixAbsolutePath(std::string_view p) {
+  if (p.empty() || p[0] != '/') return false;
+  if (p.size() == 1) return true;
+  if (p.back() == '/') return false;
+  for (size_t i = 0; i < p.size(); ++i) {
+    if (p[i] == '/' && i + 1 < p.size()) {
+      if (p[i + 1] == '/') return false;
+      if (p[i + 1] == '.') {
+        if (i + 2 == p.size() || p[i + 2] == '/') return false;
+        if (p[i + 2] == '.' && (i + 3 == p.size() || p[i + 3] == '/')) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+std::string_view PosixDirnameView(std::string_view path) {
+  if (path.empty()) return ".";
+  const bool has_root = path[0] == '/';
+  ssize_t end = -1;
+  bool matched_slash = true;
+  for (size_t i = path.size(); i-- > 1;) {
+    if (path[i] == '/') {
+      if (!matched_slash) {
+        end = static_cast<ssize_t>(i);
+        break;
+      }
+    } else {
+      matched_slash = false;
+    }
+  }
+  if (end == -1) return has_root ? "/" : ".";
+  if (has_root && end == 1) return "//";
+  return path.substr(0, static_cast<size_t>(end));
+}
+
+size_t SplitPosixRootLength(std::string_view str) {
+  size_t i = 0;
+  while (i < str.size() && str[i] == '/') ++i;
+  return i;
+}
+
+bool IsPipeOrSocketMode(uint64_t mode) {
+  const uint64_t type = mode & S_IFMT;
+#ifdef S_IFIFO
+  if (type == S_IFIFO) return true;
+#endif
+#ifdef S_IFSOCK
+  if (type == S_IFSOCK) return true;
+#endif
+  return false;
+}
+
+}  // namespace
+
+static void RealPathSync(const FunctionCallbackInfo<Value>& args) {
+  Environment* env = Environment::GetCurrent(args);
+  Isolate* isolate = env->isolate();
+
+  // Permission-enabled calls must use the JS walker in `lib/fs.js`. Return
+  // `null` so restored custom snapshots fall back cleanly instead of aborting
+  // if the JS option cache was populated at snapshot build time.
+  if (env->permission()->enabled()) {
+    args.GetReturnValue().SetNull();
+    return;
+  }
+  CHECK_GE(args.Length(), 2);
+  CHECK(args[0]->IsString());
+
+  BufferValue path(isolate, args[0]);
+  CHECK_NOT_NULL(*path);
+  const size_t p_len = path.length();
+  CHECK_GT(p_len, 0);
+  CHECK_EQ((*path)[0], '/');
+
+  const enum encoding encoding = ParseEncoding(isolate, args[1], UTF8);
+
+  const size_t initial_cap =
+      std::min<size_t>(std::max<size_t>(p_len + 64, 256), PATH_MAX_BYTES);
+  std::string p(path.out(), p_len);
+  std::string next_p;
+  std::string link_target;
+
+  struct SeenLink {
+    uint64_t dev;
+    uint64_t ino;
+    std::string target;
+  };
+  std::vector<SeenLink> seen_links;
+  auto find_seen_link = [&](uint64_t dev, uint64_t ino) -> const std::string* {
+    for (const auto& entry : seen_links) {
+      if (entry.dev == dev && entry.ino == ino) return &entry.target;
+    }
+    return nullptr;
+  };
+
+  size_t root_len = SplitPosixRootLength(p);
+  size_t hard_ends[64];
+  size_t num_hard = 0;
+  std::unordered_set<std::string> known_hard;
+  bool hard_materialized = (root_len > 1);
+
+  auto materialize_hard = [&]() {
+    if (hard_materialized) return;
+    hard_materialized = true;
+    known_hard.reserve(num_hard + 16);
+    for (size_t i = 0; i < num_hard; ++i) {
+      known_hard.emplace(p, 0, hard_ends[i]);
+    }
+    num_hard = 0;
+  };
+
+  bool reached_pipe_or_socket = false;
+
+  std::string current(p, 0, root_len);
+  std::string base = current;
+  std::string previous;
+  current.reserve(initial_cap);
+  base.reserve(initial_cap);
+  previous.reserve(initial_cap);
+  size_t pos = root_len;
+
+  while (pos < p.size()) {
+    if (env->is_stopping()) {
+      args.GetReturnValue().SetNull();
+      return;
+    }
+
+    const size_t slash_idx = p.find('/', pos);
+    const std::string_view part =
+        (slash_idx == std::string::npos)
+            ? std::string_view(p).substr(pos)
+            : std::string_view(p).substr(pos, slash_idx - pos);
+    previous = current;
+    if (slash_idx == std::string::npos) {
+      current.append(part);
+      base = previous;
+      base.append(part);
+      pos = p.size();
+    } else {
+      current.append(p, pos, slash_idx + 1 - pos);
+      base = previous;
+      base.append(part);
+      pos = slash_idx + 1;
+    }
+
+    if (part.empty() || part == ".") {
+      materialize_hard();
+      current = previous;
+      continue;
+    }
+    if (part == "..") {
+      materialize_hard();
+      base.assign(PosixDirnameView(previous));
+      current = base;
+      if (current.empty() || current.back() != '/') {
+        current.push_back('/');
+      }
+      continue;
+    }
+
+    if (hard_materialized && known_hard.contains(base)) {
+      if (reached_pipe_or_socket) {
+        break;
+      }
+      continue;
+    }
+
+    FSReqWrapSync req_lstat("lstat", base.c_str());
+    FS_SYNC_TRACE_BEGIN(lstat);
+    const int lstat_err =
+        SyncCallAndThrowOnError(env, &req_lstat, uv_fs_lstat, base.c_str());
+    FS_SYNC_TRACE_END(lstat);
+    if (is_uv_error(lstat_err)) {
+      return;
+    }
+    const uv_stat_t* st = static_cast<const uv_stat_t*>(req_lstat.req.ptr);
+    if ((st->st_mode & S_IFMT) != S_IFLNK) {
+      if (!hard_materialized && num_hard < arraysize(hard_ends)) {
+        hard_ends[num_hard++] = base.size();
+      } else {
+        materialize_hard();
+        known_hard.insert(base);
+      }
+      continue;
+    }
+
+    const std::string* cached =
+        seen_links.empty() ? nullptr : find_seen_link(st->st_dev, st->st_ino);
+    if (cached != nullptr) {
+      link_target = *cached;
+    } else {
+      FSReqWrapSync req_stat("stat", base.c_str());
+      FS_SYNC_TRACE_BEGIN(stat);
+      const int stat_err =
+          SyncCallAndThrowOnError(env, &req_stat, uv_fs_stat, base.c_str());
+      FS_SYNC_TRACE_END(stat);
+      if (is_uv_error(stat_err)) {
+        return;
+      }
+      const uv_stat_t* target_st =
+          static_cast<const uv_stat_t*>(req_stat.req.ptr);
+      reached_pipe_or_socket = IsPipeOrSocketMode(target_st->st_mode);
+
+      FSReqWrapSync req_readlink("readlink", base.c_str());
+      FS_SYNC_TRACE_BEGIN(readlink);
+      const int rl_err = SyncCallAndThrowOnError(
+          env, &req_readlink, uv_fs_readlink, base.c_str());
+      FS_SYNC_TRACE_END(readlink);
+      if (is_uv_error(rl_err)) {
+        return;
+      }
+      const char* raw_link = static_cast<const char*>(req_readlink.req.ptr);
+      const size_t raw_len = strlen(raw_link);
+      if (simdutf::validate_utf8(raw_link, raw_len)) {
+        link_target.assign(raw_link, raw_len);
+      } else {
+        Local<String> utf8_str;
+        if (!String::NewFromUtf8(isolate,
+                                 raw_link,
+                                 v8::NewStringType::kNormal,
+                                 static_cast<int>(raw_len))
+                 .ToLocal(&utf8_str)) {
+          isolate->ThrowException(ERR_STRING_TOO_LONG(isolate));
+          return;
+        }
+        BufferValue utf8_val(isolate, utf8_str);
+        CHECK_NOT_NULL(*utf8_val);
+        link_target.assign(utf8_val.out(), utf8_val.length());
+      }
+
+      seen_links.push_back(SeenLink{st->st_dev, st->st_ino, link_target});
+    }
+
+    materialize_hard();
+
+    const bool is_abs_link = !link_target.empty() && link_target[0] == '/';
+    next_p.clear();
+    if (is_abs_link) {
+      next_p.append(link_target);
+    } else {
+      next_p.append(previous);
+      next_p.append(link_target);
+    }
+    if (pos < p.size()) {
+      next_p.push_back('/');
+      next_p.append(p, pos, p.size() - pos);
+    }
+    std::swap(p, next_p);
+
+    if (!link_target.empty() && !is_abs_link && !reached_pipe_or_socket &&
+        !previous.empty() && (previous.size() == 1 || previous[1] != '/')) {
+      current = previous;
+      if (previous.size() > 1) {
+        base.assign(previous, 0, previous.size() - 1);
+      } else {
+        base = previous;
+      }
+      pos = previous.size();
+    } else {
+      root_len = SplitPosixRootLength(p);
+      current.assign(p, 0, root_len);
+      base = current;
+      pos = root_len;
+    }
+  }
+
+  std::string final_path;
+  std::string_view out_view;
+  if (IsNormalizedPosixAbsolutePath(p)) {
+    out_view = p;
+  } else {
+    final_path = "/" + NormalizeString(p, false, "/");
+    out_view = final_path;
+  }
+
+  Local<Value> ret;
+  if (StringBytes::Encode(isolate, out_view.data(), out_view.size(), encoding)
+          .ToLocal(&ret)) {
+    args.GetReturnValue().Set(ret);
+  }
+}
+#endif  // !_WIN32
 
 static void RealPath(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
@@ -5887,6 +6178,9 @@ static void CreatePerIsolateProperties(IsolateData* isolate_data,
   SetMethod(isolate, target, "writeString", WriteString);
   SetMethod(isolate, target, "writeFileUtf8", WriteFileUtf8);
   SetMethod(isolate, target, "realpath", RealPath);
+#ifndef _WIN32
+  SetMethod(isolate, target, "realpathSync", RealPathSync);
+#endif
   SetMethod(isolate, target, "copyFile", CopyFile);
 
   SetMethod(isolate, target, "chmod", Chmod);
@@ -6043,6 +6337,9 @@ void RegisterExternalReferences(ExternalReferenceRegistry* registry) {
   registry->Register(WriteString);
   registry->Register(WriteFileUtf8);
   registry->Register(RealPath);
+#ifndef _WIN32
+  registry->Register(RealPathSync);
+#endif
   registry->Register(CopyFile);
 
   registry->Register(CpSyncCheckPaths);

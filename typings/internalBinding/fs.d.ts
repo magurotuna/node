@@ -195,6 +195,8 @@ declare namespace InternalFSBinding {
   function realpath(path: StringOrBuffer, encoding: unknown, usePromises: typeof kUsePromises): Promise<string | Buffer>;
   function realpath(path: StringOrBuffer, encoding: unknown): StringOrBuffer;
 
+  function realpathSync(path: string, encoding: unknown): StringOrBuffer | null;
+
   function rename(oldPath: string, newPath: string, req: FSReqCallback): void;
   function rename(oldPath: string, newPath: string, req: undefined, ctx: FSSyncContext): void;
   function rename(oldPath: string, newPath: string, usePromises: typeof kUsePromises): Promise<void>;
@@ -291,6 +293,7 @@ export interface FsBinding {
   readFileUtf8: typeof InternalFSBinding.readFileUtf8;
   readlink: typeof InternalFSBinding.readlink;
   realpath: typeof InternalFSBinding.realpath;
+  realpathSync?: typeof InternalFSBinding.realpathSync;
   rename: typeof InternalFSBinding.rename;
   rmdir: typeof InternalFSBinding.rmdir;
   rmSync: typeof InternalFSBinding.rmSync;
